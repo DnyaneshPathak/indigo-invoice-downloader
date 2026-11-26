@@ -21,7 +21,7 @@ from selenium.webdriver.common.action_chains import ActionChains
 
 # ================= CONFIG =================
 
-WORKERS = 1               # Single worker avoids IP concurrency rate limiting on IndiGo
+WORKERS = 1          # Single worker avoids IP concurrency rate limiting on IndiGo
 WAIT = 30
 WAIT_SHORT = 15
 PDF_MIN_SIZE = 5000
@@ -39,15 +39,15 @@ BATCH_REST_SECS = 600     # 10-minute rest between batches
 # ---- Circuit Breaker ----
 # If the worker sees this many consecutive errors (across PNRs), it assumes the IP is
 # temporarily banned and sleeps for CIRCUIT_BREAKER_SLEEP seconds before resuming.
-CIRCUIT_BREAKER_LIMIT = 5
+CIRCUIT_BREAKER_LIMIT = 3
 CIRCUIT_BREAKER_SLEEP = 1800  # 30 minutes
 
 # ---- Human-like delays between requests ----
 # Realistic inter-request delays are the most effective Akamai/rate-limit mitigation.
 DELAY_BETWEEN_PNRS_MIN = 5    # minimum seconds to wait between PNRs
-DELAY_BETWEEN_PNRS_MAX = 12   # maximum seconds to wait between PNRs
+DELAY_BETWEEN_PNRS_MAX = 10  # maximum seconds to wait between PNRs
 DELAY_AFTER_ERROR_MIN = 20    # longer cooldown after any error
-DELAY_AFTER_ERROR_MAX = 40
+DELAY_AFTER_ERROR_MAX = 30
 TYPING_DELAY_MIN = 0.05       # seconds between each keystroke (human-like typing)
 TYPING_DELAY_MAX = 0.18
 
@@ -459,6 +459,11 @@ def check_for_site_error(driver, wid="?"):
     """
     try:
         body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+
+        # Handle incorrect booking details as a distinct error.
+        if "the details are incorrect" in body_text:
+            return "The details are incorrect"
+
         for pattern in ERROR_TEXT_PATTERNS:
             if pattern in body_text:
                 return f"Site error detected ('{pattern}' found in page)"
@@ -1005,6 +1010,21 @@ def worker(wid, task_queue, csv_lock):
                     continue
 
                 # Invalid PNR / booking details — no point retrying.
+                # Incorrect booking details:
+                # Skip retries and continue with the next PNR.
+                # Do not count this specific error toward the circuit breaker.
+                if (
+                    "site error detected ('incorrect' found in page)"
+                    in last_error.lower()
+                ):
+                    wlog.info(
+                        f"[WORKER {wid}] {pnr}: Ignoring the specific "
+                        "incorrect-details error for circuit-breaker purposes. "
+                        "Skipping this PNR."
+                    )
+                    break
+                # Existing handling for other invalid PNR / booking errors.
+                # All other error handling remains unchanged.
                 if any(
                     k in last_error.lower()
                     for k in ["incorrect", "invalid", "not found"]
@@ -1040,7 +1060,18 @@ def worker(wid, task_queue, csv_lock):
         # ---- Post-PNR bookkeeping ----
         if not succeeded:
             write_error(csv_lock, pnr, last_error or "Unknown error")
-            consecutive_errors += 1
+
+        # Do not count this specific error toward the circuit breaker.
+            if (
+                "site error detected ('incorrect' found in page)"
+                not in (last_error or "").lower()
+            ):
+                consecutive_errors += 1
+            else:
+                wlog.info(
+                    f"[WORKER {wid}] {pnr}: Specific incorrect error "
+                    "excluded from circuit-breaker count."
+                )
         # (consecutive_errors already reset to 0 inside the success path)
 
         # ---- Circuit Breaker ----
